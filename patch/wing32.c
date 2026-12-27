@@ -15,6 +15,10 @@
  *    stores a short base path, avoiding overflow of its fixed-size
  *    error buffer at 0x004328bc into the resource-manager pointer
  *    at 0x0043290c.
+ * 7) Wraps TonkaWndProc (via RegisterClassA) and hooks SetCursorPos
+ *    to coalesce vehicle WM_MOUSEMOVE updates to ~40 Hz and preserve
+ *    sub-threshold cursor deltas, fixing unresponsive vehicle steering
+ *    on modern high-polling-rate (500-1000+ Hz) mice.
  */
 
 #define WIN32_LEAN_AND_MEAN
@@ -156,7 +160,7 @@ static char* __cdecl Hooked_getcwd(char *buf, int maxlen)
     char shortPath[MAX_PATH];
     DWORD len = GetShortPathNameA(g_exeDir, shortPath, MAX_PATH);
 
-    if (len > 0 && len < (DWORD)maxlen) {
+    if (len > 0 && len < 64 && len < (DWORD)maxlen) {
         /* Remove trailing backslash — _getcwd doesn't include one
            (unless it's a drive root like "C:\") */
         int slen = (int)strlen(shortPath);
@@ -165,6 +169,12 @@ static char* __cdecl Hooked_getcwd(char *buf, int maxlen)
         strncpy(buf, shortPath, maxlen);
         buf[maxlen - 1] = '\0';
         Log("_getcwd hooked: returning '%s' (was '%s')\n", buf, g_exeDir);
+        return buf;
+    }
+
+    if (maxlen >= 2) {
+        strcpy(buf, ".");
+        Log("_getcwd hooked (long path fallback): returning '.' (was '%s')\n", g_exeDir);
         return buf;
     }
 
@@ -196,6 +206,145 @@ static BOOL WINAPI Hooked_SetWindowPos(
         hWndInsertAfter = HWND_TOP;
     }
     return g_origSetWindowPos(hWnd, hWndInsertAfter, X, Y, cx, cy, uFlags);
+}
+
+/* ------------------------------------------------------------------ */
+/*  1000 Hz mouse fix — 40 Hz WM_MOUSEMOVE throttle + sub-threshold   */
+/*  delta preservation for vehicle steering                           */
+/*                                                                    */
+/*  TONKA.EXE checks sqrt(dx^2+dy^2) * turnFactor >= 5.0 on each      */
+/*  WM_MOUSEMOVE (requiring up to 25 px in one event for sharp turns) */
+/*  and then calls SetCursorPos to snap the cursor back to the truck  */
+/*  even when the delta was below threshold and discarded.            */
+/*  On modern 500-1000 Hz mice, 1 ms deltas are 1-3 px and get wiped  */
+/*  out before they can accumulate.                                   */
+/* ------------------------------------------------------------------ */
+
+#define TONKA_ACTIVE_OBJ_ADDR  0x0043260c  /* short: -1 when free cursor, >=0 when controlling vehicle/item */
+#define TONKA_OBJ_TABLE_ADDR   0x004300a4  /* BYTE*: array of 0x68-byte runtime object structs */
+#define TONKA_SCROLL_X_ADDR    0x004300c2  /* USHORT: horizontal camera scroll */
+#define TONKA_SCROLL_Y_ADDR    0x004300c4  /* USHORT: vertical camera scroll */
+#define VEHICLE_MOUSE_HZ_MS    25.0        /* ~40 Hz, matching 1996 serial/PS2 mouse & frame pacing */
+#define MAX_ACCUM_RADIUS_PX    28          /* slightly above max 25 px (5.0 / 0.2) turn threshold */
+
+typedef ATOM (WINAPI *PFN_RegisterClassA)(const WNDCLASSA *);
+typedef BOOL (WINAPI *PFN_SetCursorPos)(int, int);
+
+static PFN_RegisterClassA g_origRegisterClassA;
+static PFN_SetCursorPos   g_origSetCursorPos;
+static WNDPROC            g_origTonkaWndProc;
+
+static LARGE_INTEGER g_qpcFreq;
+static LARGE_INTEGER g_lastVehicleMoveQpc;
+
+static BOOL   g_inVehicleMouseMove;
+static short  g_preObj;
+static short  g_preObjX;
+static short  g_preObjY;
+static USHORT g_preObjDir;
+static USHORT g_preScrollX;
+static USHORT g_preScrollY;
+static int    g_curMsgMouseX;
+static int    g_curMsgMouseY;
+
+static void ReadVehicleState(short *pObj, short *pX, short *pY, USHORT *pDir,
+                             USHORT *pScrollX, USHORT *pScrollY)
+{
+    short obj = *(short *)TONKA_ACTIVE_OBJ_ADDR;
+    BYTE *table = *(BYTE **)TONKA_OBJ_TABLE_ADDR;
+    *pObj = obj;
+    *pScrollX = *(USHORT *)TONKA_SCROLL_X_ADDR;
+    *pScrollY = *(USHORT *)TONKA_SCROLL_Y_ADDR;
+    if (obj >= 0 && table != NULL) {
+        BYTE *entry = table + (int)obj * 0x68;
+        *pX   = *(short *)(entry + 2);
+        *pY   = *(short *)(entry + 4);
+        *pDir = *(USHORT *)(entry + 0x18);
+    } else {
+        *pX = 0;
+        *pY = 0;
+        *pDir = 0;
+    }
+}
+
+static BOOL WINAPI Hooked_SetCursorPos(int X, int Y)
+{
+    if (g_inVehicleMouseMove) {
+        short postObj, postX, postY;
+        USHORT postDir, postScrollX, postScrollY;
+        ReadVehicleState(&postObj, &postX, &postY, &postDir, &postScrollX, &postScrollY);
+
+        BOOL changed = (postObj != g_preObj) ||
+                       (postX != g_preObjX) ||
+                       (postY != g_preObjY) ||
+                       (postDir != g_preObjDir) ||
+                       (postScrollX != g_preScrollX) ||
+                       (postScrollY != g_preScrollY);
+
+        if (!changed) {
+            int dx = g_curMsgMouseX - X;
+            int dy = g_curMsgMouseY - Y;
+            if (dx * dx + dy * dy < MAX_ACCUM_RADIUS_PX * MAX_ACCUM_RADIUS_PX) {
+                /* Sub-threshold tick: keep cursor displacement so deltas accumulate smoothly */
+                return TRUE;
+            }
+        }
+    } else {
+        /* Scene transition or initial vehicle click — reset throttle timer */
+        g_lastVehicleMoveQpc.QuadPart = 0;
+    }
+
+    return g_origSetCursorPos(X, Y);
+}
+
+static LRESULT CALLBACK Hooked_TonkaWndProc(HWND hWnd, UINT uMsg, WPARAM wParam, LPARAM lParam)
+{
+    if (uMsg == WM_MOUSEMOVE) {
+        short activeObj = *(short *)TONKA_ACTIVE_OBJ_ADDR;
+        BYTE *objTable = *(BYTE **)TONKA_OBJ_TABLE_ADDR;
+        if (activeObj >= 0 && objTable != NULL && g_qpcFreq.QuadPart > 0) {
+            LARGE_INTEGER now;
+            QueryPerformanceCounter(&now);
+            if (g_lastVehicleMoveQpc.QuadPart != 0) {
+                double elapsedMs = (double)(now.QuadPart - g_lastVehicleMoveQpc.QuadPart) * 1000.0 /
+                                   (double)g_qpcFreq.QuadPart;
+                if (elapsedMs < VEHICLE_MOUSE_HZ_MS) {
+                    return 0;
+                }
+            }
+            g_lastVehicleMoveQpc = now;
+
+            ReadVehicleState(&g_preObj, &g_preObjX, &g_preObjY, &g_preObjDir,
+                             &g_preScrollX, &g_preScrollY);
+            POINT pt;
+            pt.x = (int)(short)LOWORD(lParam);
+            pt.y = (int)(short)HIWORD(lParam);
+            ClientToScreen(hWnd, &pt);
+            g_curMsgMouseX = pt.x;
+            g_curMsgMouseY = pt.y;
+
+            g_inVehicleMouseMove = TRUE;
+            LRESULT res = CallWindowProcA(g_origTonkaWndProc, hWnd, uMsg, wParam, lParam);
+            g_inVehicleMouseMove = FALSE;
+            return res;
+        }
+    }
+    return CallWindowProcA(g_origTonkaWndProc, hWnd, uMsg, wParam, lParam);
+}
+
+static ATOM WINAPI Hooked_RegisterClassA(const WNDCLASSA *lpWndClass)
+{
+    if (lpWndClass && lpWndClass->lpszClassName &&
+        _stricmp(lpWndClass->lpszClassName, "Tonka") == 0)
+    {
+        WNDCLASSA wc = *lpWndClass;
+        g_origTonkaWndProc = wc.lpfnWndProc;
+        wc.lpfnWndProc = Hooked_TonkaWndProc;
+        Log("RegisterClassA: wrapped TonkaWndProc (%p) for 40 Hz mouse coalescing\n",
+            g_origTonkaWndProc);
+        return g_origRegisterClassA(&wc);
+    }
+    return g_origRegisterClassA(lpWndClass);
 }
 
 /* ------------------------------------------------------------------ */
@@ -255,6 +404,12 @@ static void PatchIAT(void)
     PatchIATEntry("USER32.dll", "SetWindowPos",
         (FARPROC)Hooked_SetWindowPos,
         (FARPROC*)&g_origSetWindowPos);
+    PatchIATEntry("USER32.dll", "RegisterClassA",
+        (FARPROC)Hooked_RegisterClassA,
+        (FARPROC*)&g_origRegisterClassA);
+    PatchIATEntry("USER32.dll", "SetCursorPos",
+        (FARPROC)Hooked_SetCursorPos,
+        (FARPROC*)&g_origSetCursorPos);
     PatchIATEntry("CW3215.DLL", "_getcwd",
         (FARPROC)Hooked_getcwd,
         (FARPROC*)&g_orig_getcwd);
@@ -266,6 +421,7 @@ static void EnsureIniExists(void)
     char *lastSlash = strrchr(g_exeDir, '\\');
     if (lastSlash) lastSlash[1] = '\0';
     g_exeDirLen = (int)strlen(g_exeDir);
+    SetCurrentDirectoryA(g_exeDir);
 
     snprintf(g_iniFullPath, MAX_PATH, "%sTonka.ini", g_exeDir);
     Log("EXE dir: %s\n", g_exeDir);
@@ -319,8 +475,6 @@ __declspec(dllexport) HBITMAP WINAPI WinGCreateBitmap(HDC hdc,
 __declspec(dllexport) BOOL WINAPI WinGBitBlt(HDC hdcDst, int xDst, int yDst,
     int nWidth, int nHeight, HDC hdcSrc, int xSrc, int ySrc)
 {
-    Log("WinGBitBlt(dst=%p, %d,%d,%d,%d, src=%p, %d,%d)\n",
-        hdcDst, xDst, yDst, nWidth, nHeight, hdcSrc, xSrc, ySrc);
     return BitBlt(hdcDst, xDst, yDst, nWidth, nHeight,
                   hdcSrc, xSrc, ySrc, SRCCOPY);
 }
@@ -431,6 +585,7 @@ BOOL WINAPI DllMain(HINSTANCE hinstDLL, DWORD fdwReason, LPVOID lpReserved)
 {
     if (fdwReason == DLL_PROCESS_ATTACH) {
         DisableThreadLibraryCalls(hinstDLL);
+        QueryPerformanceFrequency(&g_qpcFreq);
         LogInit();
         Log("=== WING32 shim loaded ===\n");
         SetUnhandledExceptionFilter(CrashHandler);
