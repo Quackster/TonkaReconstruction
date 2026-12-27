@@ -67,6 +67,7 @@ The launcher copies `WING32.dll` into the game directory and starts `TONKA.EXE`.
 | Missing WING32.dll | WinG library not on modern Windows | Shim DLL maps 4 WinG functions to GDI equivalents |
 | "No Local Directory, Please Run Setup" | `GetPrivateProfileStringA` looks for `Tonka.ini` in Windows directory | IAT hook redirects to EXE directory |
 | No Tonka.ini or saves folder | Original installer created these | DLL auto-creates both on first load |
+| Sluggish / unresponsive vehicle steering | `TONKA.EXE` requires ≥5–25 px per `WM_MOUSEMOVE` and snaps the cursor back via `SetCursorPos` even when sub-threshold, wiping out 1–3 px deltas from modern 500–1000 Hz mice | `TonkaWndProc` + `SetCursorPos` hooks pace vehicle `WM_MOUSEMOVE` to ~40 Hz and preserve sub-threshold deltas |
 
 ### WinG → GDI Function Mapping
 
